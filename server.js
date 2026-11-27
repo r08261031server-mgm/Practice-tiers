@@ -11,6 +11,7 @@ const cfg = require('./lib/config');
 const db = require('./lib/db');
 const auth = require('./lib/auth');
 const owner = require('./lib/owner');
+const createGhosts = require('./ghosts');                   // 【仮プレイヤー】
 
 const PORT = process.env.PORT || 3000;
 const ENV_ADMINS = (process.env.ADMIN_MCIDS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean); // 任意。基本はスプレッドシートの admins シートで管理
@@ -76,6 +77,27 @@ function pv(uid) {
   const points = pointsOf(uid);
   return { id: uid, mcid: u ? u.mcid : '???', color: u ? u.color : '', points, title: titleOf(points), ratings };
 }
+
+/* ---- 【仮プレイヤー】まだログインしていない人を、仮でランキングに載せる。本人がログインすると自動で消える ---- */
+// GAS（スプレッドシート）を呼ぶ。GAS_URL / GAS_SECRET は今までと同じ環境変数
+const gasCall = async body => {
+  const r = await fetch(process.env.GAS_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({ ...body, secret: process.env.GAS_SECRET }),
+    redirect: 'follow',
+    signal: AbortSignal.timeout(30000),
+  });
+  return r.json();
+};
+const ghosts = createGhosts({
+  gasCall,
+  getCfg: () => ({ events: cfg.EVENTS, tiers: cfg.TIERS, tierPoints: cfg.TIER_POINTS }),
+  getRegistered: () => [...db.users.values()],
+  titleOf: points => titleOf(points),
+  onChange: () => io.emit('players:changed'),
+});
+const ghostErr = e => console.error('[ghosts]', e.message);
 
 // テスターになれる種目（その種目で LT3 以上。管理者は全種目）
 const testerEvents = u => isAdmin(u)
@@ -328,6 +350,7 @@ io.on('connection', socket => {
   on('chat:send', (u, d) => chat(u, d.text));
   on('admin:setTier', (u, d) => adminSetTier(u, d));
   on('admin:sync', async u => { if (!isAdmin(u)) fail('管理者だけが使えます'); await syncFromSheet(); });
+  ghosts.attach(socket, s => isAdmin(db.users.get(s.uid)));   // 【仮プレイヤー】管理者だけが使える操作
 
   socket.on('disconnect', () => {
     if (!uid) return;
@@ -370,6 +393,7 @@ async function syncFromSheet() {
   const { changed, removed } = await db.refreshAll();
   pinAdmins();
   removed.forEach(dropUser);
+  await ghosts.reload().catch(ghostErr);             // 【仮プレイヤー】「ghosts」シートも読み直す
   if (changed) {
     io.emit('players:changed');
     refresh([...online].filter(([, set]) => set.size).map(([id]) => id));
@@ -390,15 +414,20 @@ app.get('/api/me', (req, res) => {
   res.json(u ? meState(u.id) : null);
 });
 
-// ランク持ちの全プレイヤー（ランキング・種目別ボード用）
+// ランク持ちの全プレイヤー（ランキング・種目別ボード用）。仮プレイヤーも一緒に返す
 app.get('/api/players', (_, res) => {
-  res.json([...db.users.keys()].map(pv).filter(p => Object.keys(p.ratings).length));
+  res.json([...[...db.users.keys()].map(pv).filter(p => Object.keys(p.ratings).length), ...ghosts.players()]);
 });
 
 // 誰のTier/ポイントでも見られる（アイコンをタップした時）
 app.get('/api/player/:id', (req, res) => {
   const u = db.users.get(req.params.id) || db.findByMcid(req.params.id);
-  if (!u) return res.status(404).json({ error: 'プレイヤーが見つかりません' });
+  if (!u) {
+    const key = String(req.params.id).toLowerCase();   // 【仮プレイヤー】
+    const g = ghosts.players().find(p => String(p.id).toLowerCase() === key || p.mcid.toLowerCase() === key);
+    if (g) return res.json(g);
+    return res.status(404).json({ error: 'プレイヤーが見つかりません' });
+  }
   res.json(pv(u.id));
 });
 
@@ -434,6 +463,7 @@ function loginAs(uuid, name) {
   if (!u) { u = { id: uuid, mcid: name, color: '', owned: [], sp: 0, createdAt: Date.now() }; db.saveUser(u); }
   else if (u.mcid !== name) { u.mcid = name; db.saveUser(u); }          // 改名に追従（名前はMCIDに固定）
   pinAdmins();                                                          // 管理者リストにある人なら、ここでUUIDを記録
+  ghosts.removeFor(u).catch(ghostErr);                                  // 【仮プレイヤー】この人の仮データがあれば自動で消す
   return auth.sign({ uid: uuid });
 }
 
@@ -493,6 +523,7 @@ if (auth.msEnabled) {
   try { await db.load(); }
   catch (e) { console.error('[db] 起動時の読み込みに失敗しました:', e.message); process.exit(1); }
   pinAdmins();
+  await ghosts.reload().catch(ghostErr);                  // 【仮プレイヤー】失敗しても起動は続ける
   setInterval(() => syncFromSheet().catch(e => console.error('[sync] 失敗:', e.message)), 60e3);   // シートを手で直した内容を1分ごとに反映
   server.listen(PORT, () => console.log(`Practice Tiers 起動: http://localhost:${PORT}`));
 })();
