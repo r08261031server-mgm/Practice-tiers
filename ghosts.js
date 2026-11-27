@@ -1,6 +1,7 @@
 'use strict';
 /**
- * ゴースト
+ * 仮プレイヤー（ゴースト）
+ *  - まだログインしていない実在のMCIDを、仮でランキングに載せる
  *  - データはスプレッドシートの「ghosts」シート（A:MCID / B:mace:HT2,sword:LT3 / C:uuid）
  *  - 本人がログインしたら removeFor(user) で自動的に消える
  *  - ゴーストはユーザーとしては存在しない（テスト・SP・ショップには関われない）。表示用に一覧へ足すだけ
@@ -65,13 +66,29 @@ async function lookupMany(names) {
   catch (e) { if (e.rate) throw e; return post(BULK_OLD); }
 }
 
-// 実在しそうな名前の候補をランダムに作る（読める名前 5割 / 3〜4文字のランダム 5割）
-const V = 'aeiou', C = 'bcdfghjklmnprstvwxyz', ALNUM = 'abcdefghijklmnopqrstuvwxyz0123456789';
+// 実在しそうな名前の候補をランダムに作る。数字・_・長い名前・ありそうな単語の組み合わせも混ぜる。
+// 探すときは大文字小文字は区別されず、見つかった人の本当の綴り（aaAaa や AAAAA など）がそのまま返ってくる
+const V = 'aeiou', C = 'bcdfghjklmnprstvwxyz', CHARS = 'abcdefghijklmnopqrstuvwxyz0123456789__';
+const WORDS = ['dark', 'fire', 'ice', 'pro', 'ninja', 'dragon', 'shadow', 'king', 'pvp', 'noob', 'cool', 'sword', 'legend',
+  'blue', 'red', 'wolf', 'fox', 'tiger', 'storm', 'night', 'sky', 'moon', 'star', 'ghost', 'craft', 'miner', 'gamer', 'epic',
+  'mega', 'ultra', 'zero', 'alpha', 'omega', 'mc', 'bed', 'wars', 'crystal', 'mace', 'axe', 'bow', 'arrow', 'hunter', 'blade',
+  'flame', 'frost', 'thunder', 'rock', 'sand', 'cat', 'dog', 'bear', 'lion', 'panda', 'snow', 'rain', 'sun', 'x', 'yt', 'real'];
+const rnd = k => Math.floor(Math.random() * k);
+const digits = n => Array.from({ length: n }, () => rnd(10)).join('');
+const syl = n => Array.from({ length: n }, () => pick(C) + pick(V)).join('');
 function randomName() {
-  if (Math.random() < 0.5) {
-    return [...pick(['CVCV', 'CVCVC', 'CVCCV', 'VCVC', 'CVCVCV'])].map(c => (c === 'C' ? pick(C) : pick(V))).join('');
-  }
-  return Array.from({ length: 3 + Math.floor(Math.random() * 2) }, () => pick(ALNUM)).join('');
+  const r = Math.random();
+  let n;
+  if (r < 0.18) n = syl(2 + rnd(2));                                                    // 読める名前（4〜6文字）
+  else if (r < 0.28) n = Array.from({ length: 3 + rnd(3) }, () => pick(CHARS)).join('');   // 3〜5文字のランダム（数字・_も）
+  else if (r < 0.46) n = pick(WORDS) + digits(1 + rnd(4));                              // 単語＋数字（例: wolf123）
+  else if (r < 0.62) n = pick(WORDS) + '_' + pick(WORDS) + (rnd(2) ? digits(1 + rnd(3)) : '');   // 単語_単語（例: dark_fox07）
+  else if (r < 0.74) n = syl(4 + rnd(3));                                               // 長めの読める名前（8〜12文字）
+  else if (r < 0.84) n = rnd(2) ? '_' + pick(WORDS) + '_' : pick(WORDS) + '_' + syl(2); // _で挟む／_のあとに続ける
+  else if (r < 0.92) n = pick(WORDS) + pick(WORDS) + digits(rnd(5));                    // 単語＋単語＋数字（長い名前）
+  else n = pick(CHARS.slice(0, 26)).repeat(3 + rnd(4));                                 // 同じ文字の連続（例: aaaaa）
+  n = n.slice(0, 16);
+  return /^\w{3,16}$/.test(n) ? n : syl(2);
 }
 
 /**
