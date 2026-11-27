@@ -1,7 +1,6 @@
 'use strict';
 /**
- * 仮プレイヤー（ゴースト）
- *  - まだログインしていない実在のMCIDを、仮でランキングに載せる
+ * ゴースト
  *  - データはスプレッドシートの「ghosts」シート（A:MCID / B:mace:HT2,sword:LT3 / C:uuid）
  *  - 本人がログインしたら removeFor(user) で自動的に消える
  *  - ゴーストはユーザーとしては存在しない（テスト・SP・ショップには関われない）。表示用に一覧へ足すだけ
@@ -24,6 +23,7 @@ const SEED = {
   decay: 0.6,         // Tierが1段上がるごとに、出る確率がこの倍になる（小さいほど上位が出にくい）
   htTwoPlus: 0.5,     // HT2以上は、さらにこの倍
   ztThreePlus: 0.02,  // ZT3以上は、さらにこの倍（ほぼ出ない）
+  eventCounts: [30, 25, 20, 12, 8, 5],   // 1種目だけ・2種目・3種目…と持つ人の割合（個数を増やしたいなら右に数字を足す）
 };
 // tiers は弱い→強いの並び（/api/config の tiers と同じ）。各Tierの「出やすさ」を返す
 function tierWeights(tiers) {
@@ -170,7 +170,11 @@ function createGhosts({ gasCall, getCfg, getRegistered, titleOf = () => '', onCh
       return cfg.tiers[0];
     };
     const r = {};
-    shuffle(cfg.events.map(e => e.id)).slice(0, 1 + Math.floor(Math.random() * 3)).forEach(e => { r[e] = pickTier(); });
+    const evs = shuffle(cfg.events.map(e => e.id));
+    const cw = SEED.eventCounts.slice(0, evs.length);
+    let x = Math.random() * cw.reduce((a, b) => a + b, 0), n = 1;
+    for (let i = 0; i < cw.length; i++) { x -= cw[i]; if (x <= 0) { n = i + 1; break; } }
+    evs.slice(0, n).forEach(e => { r[e] = pickTier(); });
     return r;
   }
 
