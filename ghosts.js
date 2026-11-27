@@ -1,0 +1,252 @@
+'use strict';
+/**
+ * 仮プレイヤー（ゴースト）
+ *  - まだログインしていない実在のMCIDを、仮でランキングに載せる
+ *  - データはスプレッドシートの「ghosts」シート（A:MCID / B:mace:HT2,sword:LT3 / C:uuid）
+ *  - 本人がログインしたら removeFor(user) で自動的に消える
+ *  - ゴーストはユーザーとしては存在しない（テスト・SP・ショップには関われない）。表示用に一覧へ足すだけ
+ *  - 顔スキンは uuid から自動で表示される（画面側の処理）
+ */
+const MOJANG = 'https://api.mojang.com/users/profiles/minecraft/';
+const BULK = 'https://api.minecraftservices.com/minecraft/profile/lookup/bulk/byname';   // 10個まで一度に実在確認できる
+const BULK_OLD = 'https://api.mojang.com/profiles/minecraft';                            // 上がだめな時の予備
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const norm = s => String(s || '').replace(/-/g, '').toLowerCase();
+const pick = s => s[Math.floor(Math.random() * s.length)];
+const shuffle = a => {
+  const b = [...a];
+  for (let i = b.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [b[i], b[j]] = [b[j], b[i]]; }
+  return b;
+};
+
+// ★ ランダム振り分けの確率（数字を変えると調整できます）
+const SEED = {
+  decay: 0.6,         // Tierが1段上がるごとに、出る確率がこの倍になる（小さいほど上位が出にくい）
+  htTwoPlus: 0.5,     // HT2以上は、さらにこの倍
+  ztThreePlus: 0.02,  // ZT3以上は、さらにこの倍（ほぼ出ない）
+};
+// tiers は弱い→強いの並び（/api/config の tiers と同じ）。各Tierの「出やすさ」を返す
+function tierWeights(tiers) {
+  const at = name => tiers.findIndex(t => t.toUpperCase() === name);
+  const ht2 = at('HT2');
+  let zt3 = at('ZT3');
+  if (zt3 < 0) zt3 = tiers.findIndex(t => t[0].toUpperCase() === 'Z');   // ZT3という名前が無ければ、最初のZ系Tierから
+  return tiers.map((_, i) => {
+    let w = Math.pow(SEED.decay, i);
+    if (ht2 >= 0 && i >= ht2) w *= SEED.htTwoPlus;
+    if (zt3 >= 0 && i >= zt3) w *= SEED.ztThreePlus;
+    return w;
+  });
+}
+
+// MCIDが実在するか1人ずつ確認して、UUIDと正しい大文字小文字を取る（Node 18+）
+async function lookup(mcid) {
+  try {
+    const r = await fetch(MOJANG + encodeURIComponent(mcid), { signal: AbortSignal.timeout(8000) });
+    if (!r.ok) return null;
+    const j = await r.json();
+    return j && j.id ? { uuid: j.id, mcid: j.name } : null;
+  } catch (e) { return null; }
+}
+
+// 最大10個の名前をまとめて確認 → 実在するものだけ返す。回数制限(429)のときは e.rate = true で投げる
+async function lookupMany(names) {
+  const post = async url => {
+    const r = await fetch(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(names), signal: AbortSignal.timeout(10000),
+    });
+    if (r.status === 429) { const e = new Error('rate limited'); e.rate = true; throw e; }
+    if (!r.ok) throw new Error('http ' + r.status);
+    const j = await r.json();
+    return Array.isArray(j) ? j.filter(x => x && x.id && x.name).map(x => ({ uuid: x.id, mcid: x.name })) : [];
+  };
+  try { return await post(BULK); }
+  catch (e) { if (e.rate) throw e; return post(BULK_OLD); }
+}
+
+// 実在しそうな名前の候補をランダムに作る（読める名前 5割 / 3〜4文字のランダム 5割）
+const V = 'aeiou', C = 'bcdfghjklmnprstvwxyz', ALNUM = 'abcdefghijklmnopqrstuvwxyz0123456789';
+function randomName() {
+  if (Math.random() < 0.5) {
+    return [...pick(['CVCV', 'CVCVC', 'CVCCV', 'VCVC', 'CVCVCV'])].map(c => (c === 'C' ? pick(C) : pick(V))).join('');
+  }
+  return Array.from({ length: 3 + Math.floor(Math.random() * 2) }, () => pick(ALNUM)).join('');
+}
+
+/**
+ * @param gasCall       async (body) => GASの返事。例: body = { action:'ghosts' } / { action:'batch', ops:[...] }（secretは中で付ける）
+ * @param getCfg        () => { events:[{id,name}], tiers:[...], tierPoints:{...} }
+ * @param getRegistered () => ログイン済みユーザーの配列 [{ id, mcid }, ...]
+ * @param titleOf       (points, ratings) => 称号の文字列
+ * @param onChange      () => 一覧が変わった時に呼ぶ（例: io.emit('players:changed')）
+ */
+function createGhosts({ gasCall, getCfg, getRegistered, titleOf = () => '', onChange = () => {} }) {
+  console.log('[ghosts] 仮プレイヤー機能を読み込みました');
+  let rows = [];                 // シート「ghosts」の写し: { mcid, ratings, uuid }
+  const missed = new Set();      // 実在しなかった名前（毎分しつこく問い合わせない）
+  let busy = false;              // 自動追加の最中は、シートからの読み直しを止める
+
+  const parse = str => {         // "mace:HT2,sword:LT3" -> { mace:'HT2', sword:'LT3' }
+    const cfg = getCfg(), ids = cfg.events.map(e => e.id), out = {};
+    String(str || '').split(',').forEach(p => {
+      const [e, t] = p.split(':').map(s => (s || '').trim());
+      const T = cfg.tiers.find(x => x.toUpperCase() === (t || '').toUpperCase());
+      if (ids.includes(e) && T) out[e] = T;
+    });
+    return out;
+  };
+  const stringify = r => Object.entries(r).map(([e, t]) => e + ':' + t).join(',');
+  const findRow = mcid => rows.find(g => g.mcid.toLowerCase() === String(mcid).toLowerCase());
+  const same = (g, u) =>
+    g.mcid.toLowerCase() === String(u.mcid || '').toLowerCase() || !!(g.uuid && u.id && norm(g.uuid) === norm(u.id));
+  const taken = m => getRegistered().some(u => same(m, u));
+  const gas = async body => {
+    const r = await gasCall(body);
+    if (!r || !r.ok) throw new Error('スプレッドシートの更新に失敗しました（GASを新しいバージョンで再デプロイしましたか？）' + (r && r.error ? '：' + r.error : ''));
+    return r;
+  };
+  const save = g => gas({ action: 'batch', ops: [{ t: 'ghosts', op: 'upsert', row: g }] });
+  const del = list => gas({ action: 'batch', ops: list.map(g => ({ t: 'ghosts', op: 'delete', row: { mcid: g.mcid } })) });
+
+  // シートから読み直す（起動時と、1分ごとの同期のときに呼ぶ）。手で書いた行はUUIDを自動で埋める
+  async function reload() {
+    if (busy) return;
+    const r = await gasCall({ action: 'ghosts' });
+    if (!r || !r.ok) { console.error('[ghosts] シートの読み込みに失敗:', r && r.error); return; }
+    const before = JSON.stringify(rows);
+    rows = r.ghosts;
+    for (const g of rows.filter(x => !x.uuid && !missed.has(x.mcid.toLowerCase()))) {
+      const m = await lookup(g.mcid);
+      if (m) { g.uuid = m.uuid; await save(g); } else missed.add(g.mcid.toLowerCase());
+    }
+    if (JSON.stringify(rows) !== before) onChange();
+  }
+
+  // /api/players と /api/player/:id に足す表示用の一覧（ログイン済みの人は自動で除く）
+  function players() {
+    const cfg = getCfg(), reg = getRegistered();
+    return rows.filter(g => !reg.some(u => same(g, u))).map(g => {
+      const ratings = parse(g.ratings);
+      const points = Object.values(ratings).reduce((s, t) => s + (cfg.tierPoints[t] || 0), 0);
+      return { id: g.uuid || 'ghost-' + g.mcid.toLowerCase(), mcid: g.mcid, color: '', ratings, points, title: titleOf(points, ratings), ghost: true };
+    }).filter(p => Object.keys(p.ratings).length);
+  }
+
+  // 本人がログインした時に呼ぶ → その人のゴーストを消す
+  async function removeFor(user) {
+    const hit = rows.filter(g => same(g, user));
+    if (!hit.length) return;
+    rows = rows.filter(g => !hit.includes(g));
+    onChange();                // 先に画面へ知らせる（シートの行は、そのあと消す）
+    await del(hit);
+  }
+
+  // 個別指定（例: wemmbu を mace の HT2 に）。tier が空ならその種目を外す
+  async function setTier(mcid, event, tier) {
+    const cfg = getCfg();
+    if (!cfg.events.some(e => e.id === event)) throw new Error('種目が正しくありません');
+    const T = tier ? cfg.tiers.find(x => x.toUpperCase() === String(tier).toUpperCase()) : '';
+    if (tier && !T) throw new Error('Tierが正しくありません');
+    const m = await lookup(mcid);
+    if (!m) throw new Error('そのMCIDは見つかりませんでした');
+    if (taken(m)) throw new Error('すでにログイン済みの人です（「Tierを直接設定」を使ってください）');
+    let g = findRow(m.mcid);
+    if (!g) { g = { mcid: m.mcid, ratings: '', uuid: m.uuid }; rows.push(g); }
+    const r = parse(g.ratings);
+    if (T) r[event] = T; else delete r[event];
+    g.ratings = stringify(r);
+    if (Object.keys(r).length) await save(g);
+    else { rows = rows.filter(x => x !== g); await del([g]); }
+    onChange();
+  }
+
+  // ランダムな種目（1〜3個）に、確率で重み付けしたランダムなTierを付ける
+  function randomRatings() {
+    const cfg = getCfg(), ws = tierWeights(cfg.tiers), sum = ws.reduce((a, b) => a + b, 0);
+    const pickTier = () => {
+      let x = Math.random() * sum;
+      for (let i = 0; i < ws.length; i++) { x -= ws[i]; if (x <= 0) return cfg.tiers[i]; }
+      return cfg.tiers[0];
+    };
+    const r = {};
+    shuffle(cfg.events.map(e => e.id)).slice(0, 1 + Math.floor(Math.random() * 3)).forEach(e => { r[e] = pickTier(); });
+    return r;
+  }
+
+  // 名前の候補を10個ずつ確認して、実在して未登録の人を count 人まで足す（共通の処理）
+  async function fillFrom(nextBatch, count) {
+    busy = true;
+    const fresh = [];
+    let limited = false, tries = 0, fails = 0, lastErr = '';
+    const t0 = Date.now();
+    try {
+      while (fresh.length < count && tries < 100 && Date.now() - t0 < 60000) {
+        const batch = nextBatch();
+        if (!batch) break;
+        tries++;
+        let found;
+        try { found = await lookupMany(batch); fails = 0; }
+        catch (e) {
+          if (e.rate) { limited = true; break; }
+          fails++; lastErr = e.message;
+          console.error('[ghosts] 名前の確認に失敗:', e.message);
+          if (fails >= 3) break;
+          continue;
+        }
+        for (const m of found) {
+          if (fresh.length >= count) break;
+          if (findRow(m.mcid) || fresh.some(f => f.mcid.toLowerCase() === m.mcid.toLowerCase()) || taken(m)) continue;
+          fresh.push({ mcid: m.mcid, ratings: stringify(randomRatings()), uuid: m.uuid });
+        }
+        await sleep(300);
+      }
+      console.log('[ghosts] 自動追加: ' + fresh.length + '人 / 確認' + tries + '回 / ' + (Date.now() - t0) + 'ms');
+      if (fresh.length) {
+        await gas({ action: 'batch', ops: fresh.map(g => ({ t: 'ghosts', op: 'upsert', row: g })) });
+        rows.push(...fresh);
+        onChange();
+      } else if (fails >= 3) {
+        throw new Error('Mojangに接続できませんでした（' + lastErr + '）。少し待ってからもう一度試してください');
+      }
+    } finally { busy = false; }
+    return { added: fresh.length, limited };
+  }
+
+  // 自動：実在しそうな名前をランダムに作って、実在した人を追加する
+  const seedAuto = count => fillFrom(() => [...new Set(Array.from({ length: 10 }, randomName))], count);
+
+  // 手動：貼り付けたMCIDの中から、実在してて未登録の人をランダムに追加する
+  function seedList(namesText, count) {
+    const names = shuffle([...new Set(String(namesText || '').split(/[\s,、]+/).filter(n => /^\w{3,16}$/.test(n)))]).slice(0, 300);
+    let i = 0;
+    return fillFrom(() => (i < names.length ? names.slice(i, (i += 10)) : null), count);
+  }
+
+  async function clear() {
+    const list = rows;
+    rows = [];
+    for (let i = 0; i < list.length; i += 50) await del(list.slice(i, i + 50));
+    onChange();
+  }
+
+  // 管理者だけが使える操作を、socketに登録する（isAdmin: socket => true/false）
+  function attach(socket, isAdmin) {
+    const guard = fn => async (data, cb) => {
+      cb = typeof cb === 'function' ? cb : () => {};
+      if (!isAdmin(socket)) return cb({ error: '管理者だけが使えます' });
+      try { cb((await fn(data || {})) || { ok: true }); }
+      catch (e) { cb({ error: e.message || '失敗しました' }); }
+    };
+    const n = d => Math.min(100, Math.max(1, +d.count || 10));
+    socket.on('admin:ghostSet', guard(d => setTier(String(d.mcid || '').trim(), d.event, d.tier)));
+    socket.on('admin:ghostAuto', guard(async d => ({ ok: true, ...(await seedAuto(n(d))), total: rows.length })));
+    socket.on('admin:ghostSeed', guard(async d => ({ ok: true, ...(await seedList(d.names, n(d))), total: rows.length })));
+    socket.on('admin:ghostClear', guard(() => clear()));
+  }
+
+  return { reload, players, removeFor, attach };
+}
+
+module.exports = createGhosts;
+createGhosts.tierWeights = tierWeights;
