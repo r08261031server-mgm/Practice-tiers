@@ -17,6 +17,7 @@ const PORT = process.env.PORT || 3000;
 const ENV_ADMINS = (process.env.ADMIN_MCIDS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean); // 任意。基本はスプレッドシートの admins シートで管理
 const RETEST_MS = Number(process.env.RETEST_DAYS ?? 14) * 864e5; // 同じ種目を再テストできるまでの日数
 const OFFLINE_MS = 3 * 60e3;                                       // 切断が続いたら受付/待機を自動解除
+const RANK_MAX = cfg.RANK_MAX || 1500;                             // ランキングに載せる人数（これより下は「ランキング外」。名前検索では出る）
 
 const app = express();
 app.set('trust proxy', 1);
@@ -406,8 +407,7 @@ const authedUser = req => userFromToken(bearer(req.headers.authorization));
 app.get('/api/config', (_, res) => res.json({
   events: cfg.EVENTS, tiers: cfg.TIERS, tierPoints: cfg.TIER_POINTS, titles: cfg.TITLES,
   colors: cfg.COLORS, queueMax: cfg.QUEUE_MAX, testerMinTier: cfg.TESTER_MIN_TIER, spPerPoint: cfg.SP_PER_POINT,
-  msLogin: auth.msEnabled,
-    rankMax: cfg.RANK_MAX || 1500,
+  msLogin: auth.msEnabled, rankMax: RANK_MAX,
 }));
 
 app.get('/api/me', (req, res) => {
@@ -415,9 +415,23 @@ app.get('/api/me', (req, res) => {
   res.json(u ? meState(u.id) : null);
 });
 
-// ランク持ちの全プレイヤー（ランキング・種目別ボード用）。仮プレイヤーも一緒に返す
+// ランク持ちの全プレイヤー（本物＋仮プレイヤー）。ポイントが高い順に上位 RANK_MAX 人だけ、順位つきで返す
+const allPlayers = () => [...[...db.users.keys()].map(pv).filter(p => Object.keys(p.ratings).length), ...ghosts.players()];
+const byRank = (a, b) => b.points - a.points || a.mcid.localeCompare(b.mcid);   // 同点はMCID順
 app.get('/api/players', (_, res) => {
-  res.json([...[...db.users.keys()].map(pv).filter(p => Object.keys(p.ratings).length), ...ghosts.players()]);
+  res.json(allPlayers().sort(byRank).slice(0, RANK_MAX).map((p, i) => ({ ...p, rank: i + 1 })));
+});
+
+// 名前検索（ランキング外の人も出る。rank が null ならランキング外）
+app.get('/api/search', (req, res) => {
+  const q = String(req.query.q || '').trim().toLowerCase().slice(0, 32);
+  if (!q) return res.json([]);
+  const hit = allPlayers().sort(byRank)
+    .map((p, i) => ({ ...p, rank: i < RANK_MAX ? i + 1 : null }))
+    .filter(p => p.mcid.toLowerCase().includes(q));
+  const pre = p => (p.mcid.toLowerCase().startsWith(q) ? 1 : 0);
+  hit.sort((a, b) => pre(b) - pre(a));                 // 前方一致を先に（同じ中では順位順のまま）
+  res.json(hit.slice(0, 30));
 });
 
 // 誰のTier/ポイントでも見られる（アイコンをタップした時）
