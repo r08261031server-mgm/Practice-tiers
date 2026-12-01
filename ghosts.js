@@ -6,6 +6,7 @@
  *  - 本人がログインしたら removeFor(user) で自動的に消える
  *  - ゴーストはユーザーとしては存在しない（テスト・SP・ショップには関われない）。表示用に一覧へ足すだけ
  *  - 顔スキンは uuid から自動で表示される（画面側の処理）
+ *  - 追加するとき「高Tier設定」をONにすると、Tierを3〜6個持ち、HT4が中心になる（下の HIGH で調整）
  */
 const MOJANG = 'https://api.mojang.com/users/profiles/minecraft/';
 const BULK = 'https://api.minecraftservices.com/minecraft/profile/lookup/bulk/byname';   // 10個まで一度に実在確認できる
@@ -18,6 +19,12 @@ const shuffle = a => {
   for (let i = b.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [b[i], b[j]] = [b[j], b[i]]; }
   return b;
 };
+// 重み付きで1つ選ぶ（w(item) が「出やすさ」）
+const wpick = (items, w) => {
+  let x = Math.random() * items.reduce((s, i) => s + w(i), 0);
+  for (const i of items) { x -= w(i); if (x < 0) return i; }
+  return items[items.length - 1];
+};
 
 // ★ ランダム振り分けの確率（数字を変えると調整できます）
 const SEED = {
@@ -25,6 +32,12 @@ const SEED = {
   htTwoPlus: 0.5,     // HT2以上は、さらにこの倍
   ztThreePlus: 0.02,  // ZT3以上は、さらにこの倍（ほぼ出ない）
   eventCounts: [30, 25, 20, 12, 8, 5],   // 1種目だけ・2種目・3種目…と持つ人の割合（個数を増やしたいなら右に数字を足す）
+};
+// ★ 「高Tier設定」ONのときの振り分け（数字は出やすさの比率。好きに変えてOK）
+const HIGH = {
+  counts: { 3: 45, 4: 30, 5: 17, 6: 8 },   // 持つTierの個数（3〜6個。上限は6）の割合
+  // Tierごとの出やすさ。HT4が一番。HT4以上は出やすく、HT4より下（LT4・HT5・LT5）はまれ
+  weights: { LT5: 1, HT5: 2, LT4: 5, HT4: 30, LT3: 22, HT3: 16, LT2: 10, HT2: 7, LT1: 4, HT1: 3, ZT3: 1.5, ZT2: 1, ZT1: 0.5 },
 };
 // tiers は弱い→強いの並び（/api/config の tiers と同じ）。各Tierの「出やすさ」を返す
 function tierWeights(tiers) {
@@ -178,16 +191,25 @@ function createGhosts({ gasCall, getCfg, getRegistered, titleOf = () => '', onCh
     onChange();
   }
 
-  // ランダムな種目（1〜3個）に、確率で重み付けしたランダムなTierを付ける
-  function randomRatings() {
-    const cfg = getCfg(), ws = tierWeights(cfg.tiers), sum = ws.reduce((a, b) => a + b, 0);
+  // ランダムな種目に、確率で重み付けしたランダムなTierを付ける。
+  // high=true（高Tier設定）：Tierを3〜6個持ち、HT4が中心（HT4以上が出やすく、HT4より下はまれ）
+  function randomRatings(high = false) {
+    const cfg = getCfg();
+    const evs = shuffle(cfg.events.map(e => e.id));
+    const r = {};
+    const hw = t => HIGH.weights[String(t).toUpperCase()] || 0;
+    const hts = cfg.tiers.filter(t => hw(t) > 0);
+    if (high && hts.length) {
+      const n = Math.min(evs.length, wpick(Object.keys(HIGH.counts).map(Number), k => HIGH.counts[k]));
+      evs.slice(0, n).forEach(e => { r[e] = wpick(hts, hw); });
+      return r;
+    }
+    const ws = tierWeights(cfg.tiers), sum = ws.reduce((a, b) => a + b, 0);
     const pickTier = () => {
       let x = Math.random() * sum;
       for (let i = 0; i < ws.length; i++) { x -= ws[i]; if (x <= 0) return cfg.tiers[i]; }
       return cfg.tiers[0];
     };
-    const r = {};
-    const evs = shuffle(cfg.events.map(e => e.id));
     const cw = SEED.eventCounts.slice(0, evs.length);
     let x = Math.random() * cw.reduce((a, b) => a + b, 0), n = 1;
     for (let i = 0; i < cw.length; i++) { x -= cw[i]; if (x <= 0) { n = i + 1; break; } }
@@ -195,8 +217,8 @@ function createGhosts({ gasCall, getCfg, getRegistered, titleOf = () => '', onCh
     return r;
   }
 
-  // 名前の候補を10個ずつ確認して、実在して未登録の人を count 人まで足す（共通の処理）
-  async function fillFrom(nextBatch, count) {
+  // 名前の候補を10個ずつ確認して、実在して未登録の人を count 人まで足す（共通の処理）。high=高Tier設定
+  async function fillFrom(nextBatch, count, high = false) {
     busy = true;
     const fresh = [];
     let limited = false, tries = 0, fails = 0, lastErr = '';
@@ -218,11 +240,11 @@ function createGhosts({ gasCall, getCfg, getRegistered, titleOf = () => '', onCh
         for (const m of found) {
           if (fresh.length >= count) break;
           if (findRow(m.mcid) || fresh.some(f => f.mcid.toLowerCase() === m.mcid.toLowerCase()) || taken(m)) continue;
-          fresh.push({ mcid: m.mcid, ratings: stringify(randomRatings()), uuid: m.uuid });
+          fresh.push({ mcid: m.mcid, ratings: stringify(randomRatings(high)), uuid: m.uuid });
         }
         await sleep(300);
       }
-      console.log('[ghosts] 自動追加: ' + fresh.length + '人 / 確認' + tries + '回 / ' + (Date.now() - t0) + 'ms');
+      console.log('[ghosts] 自動追加: ' + fresh.length + '人' + (high ? '（高Tier）' : '') + ' / 確認' + tries + '回 / ' + (Date.now() - t0) + 'ms');
       if (fresh.length) {
         await gas({ action: 'batch', ops: fresh.map(g => ({ t: 'ghosts', op: 'upsert', row: g })) });
         rows.push(...fresh);
@@ -235,13 +257,13 @@ function createGhosts({ gasCall, getCfg, getRegistered, titleOf = () => '', onCh
   }
 
   // 自動：実在しそうな名前をランダムに作って、実在した人を追加する
-  const seedAuto = count => fillFrom(() => [...new Set(Array.from({ length: 10 }, randomName))], count);
+  const seedAuto = (count, high) => fillFrom(() => [...new Set(Array.from({ length: 10 }, randomName))], count, high);
 
   // 手動：貼り付けたMCIDの中から、実在してて未登録の人をランダムに追加する
-  function seedList(namesText, count) {
+  function seedList(namesText, count, high) {
     const names = shuffle([...new Set(String(namesText || '').split(/[\s,、]+/).filter(n => /^\w{3,16}$/.test(n)))]).slice(0, 300);
     let i = 0;
-    return fillFrom(() => (i < names.length ? names.slice(i, (i += 10)) : null), count);
+    return fillFrom(() => (i < names.length ? names.slice(i, (i += 10)) : null), count, high);
   }
 
   async function clear() {
@@ -261,8 +283,8 @@ function createGhosts({ gasCall, getCfg, getRegistered, titleOf = () => '', onCh
     };
     const n = d => Math.min(100, Math.max(1, +d.count || 10));
     socket.on('admin:ghostSet', guard(d => setTier(String(d.mcid || '').trim(), d.event, d.tier)));
-    socket.on('admin:ghostAuto', guard(async d => ({ ok: true, ...(await seedAuto(n(d))), total: rows.length })));
-    socket.on('admin:ghostSeed', guard(async d => ({ ok: true, ...(await seedList(d.names, n(d))), total: rows.length })));
+    socket.on('admin:ghostAuto', guard(async d => ({ ok: true, ...(await seedAuto(n(d), !!d.high)), total: rows.length })));
+    socket.on('admin:ghostSeed', guard(async d => ({ ok: true, ...(await seedList(d.names, n(d), !!d.high)), total: rows.length })));
     socket.on('admin:ghostClear', guard(() => clear()));
   }
 
