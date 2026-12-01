@@ -1,5 +1,5 @@
 'use strict';
-/**
+/** 
  * 仮プレイヤー（ゴースト）
  *  - まだログインしていない実在のMCIDを、仮でランキングに載せる
  *  - データはスプレッドシートの「ghosts」シート（A:MCID / B:mace:HT2,sword:LT3 / C:uuid）
