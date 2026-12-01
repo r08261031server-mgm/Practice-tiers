@@ -407,6 +407,7 @@ app.get('/api/config', (_, res) => res.json({
   events: cfg.EVENTS, tiers: cfg.TIERS, tierPoints: cfg.TIER_POINTS, titles: cfg.TITLES,
   colors: cfg.COLORS, queueMax: cfg.QUEUE_MAX, testerMinTier: cfg.TESTER_MIN_TIER, spPerPoint: cfg.SP_PER_POINT,
   msLogin: auth.msEnabled,
+    rankMax: cfg.RANK_MAX || 1500,
 }));
 
 app.get('/api/me', (req, res) => {
