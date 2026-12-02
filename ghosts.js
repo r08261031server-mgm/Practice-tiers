@@ -1,5 +1,5 @@
 'use strict';
-/** 
+/**
  * 仮プレイヤー（ゴースト）
  *  - まだログインしていない実在のMCIDを、仮でランキングに載せる
  *  - データはスプレッドシートの「ghosts」シート（A:MCID / B:mace:HT2,sword:LT3 / C:uuid）
@@ -79,28 +79,36 @@ async function lookupMany(names) {
   catch (e) { if (e.rate) throw e; return post(BULK_OLD); }
 }
 
-// 実在しそうな名前の候補をランダムに作る。数字・_・長い名前・ありそうな単語の組み合わせも混ぜる。
+// 実在しそうな名前の候補をランダムに作る。「そこら辺にいる適当な名前」が中心で、数字だけ・数字まじり・
+// キー連打風・覚えにくいランダム文字列を多めに混ぜる（凝った英単語の名前は少しだけ）。
 // 探すときは大文字小文字は区別されず、見つかった人の本当の綴り（aaAaa や AAAAA など）がそのまま返ってくる
-const V = 'aeiou', C = 'bcdfghjklmnprstvwxyz', CHARS = 'abcdefghijklmnopqrstuvwxyz0123456789__';
+const V = 'aeiou', C = 'bcdfghjklmnprstvwxyz', LET = 'abcdefghijklmnopqrstuvwxyz', ALNUM = LET + '0123456789';
+const KEYS = ['qwertyuiop', 'asdfghjkl', 'zxcvbnm', '1234567890'];
 const WORDS = ['dark', 'fire', 'ice', 'pro', 'ninja', 'dragon', 'shadow', 'king', 'pvp', 'noob', 'cool', 'sword', 'legend',
   'blue', 'red', 'wolf', 'fox', 'tiger', 'storm', 'night', 'sky', 'moon', 'star', 'ghost', 'craft', 'miner', 'gamer', 'epic',
   'mega', 'ultra', 'zero', 'alpha', 'omega', 'mc', 'bed', 'wars', 'crystal', 'mace', 'axe', 'bow', 'arrow', 'hunter', 'blade',
   'flame', 'frost', 'thunder', 'rock', 'sand', 'cat', 'dog', 'bear', 'lion', 'panda', 'snow', 'rain', 'sun', 'x', 'yt', 'real'];
 const rnd = k => Math.floor(Math.random() * k);
-const digits = n => Array.from({ length: n }, () => rnd(10)).join('');
+const between = (a, b) => a + rnd(b - a + 1);
+const rs = (set, n) => Array.from({ length: n }, () => pick(set)).join('');            // set の中からn文字ランダムに
+const digits = n => rs('0123456789', n);
 const syl = n => Array.from({ length: n }, () => pick(C) + pick(V)).join('');
+// ★ 名前の作り方と出やすさ（左の数字が出やすさ。変えると調整できます）
+const NAME_KINDS = [
+  [18, () => rs(ALNUM, between(4, 8))],                                       // 英数字ランダム（例: k3x9a）
+  [14, () => digits(Math.random() < 0.7 ? between(3, 6) : between(7, 9))],    // 数字だけ（例: 48215）
+  [12, () => rs(LET, between(4, 8))],                                         // 英字ランダム（例: qkzmt）
+  [14, () => rs(LET, between(3, 6)) + digits(between(1, 6))],                 // 英字＋数字（例: kmt0420）
+  [6, () => digits(between(1, 4)) + rs(LET, between(2, 5))],                  // 数字＋英字（例: 12abc）
+  [8, () => syl(between(2, 3)) + digits(rnd(5))],                             // 読める名前＋数字（例: kami2009）
+  [6, () => rs(ALNUM, between(2, 6)) + '_' + rs(ALNUM, between(1, 6))],       // _つき（例: ab_12）
+  [8, () => { const k = pick(KEYS), s = rnd(k.length - 3); return k.slice(s, s + between(4, 8)) + (rnd(2) ? digits(between(1, 4)) : ''); }],   // キー連打風（例: asdfgh12）
+  [3, () => pick(ALNUM).repeat(between(3, 7))],                               // 同じ文字の連続（例: aaaaa / 77777）
+  [6, () => pick(WORDS) + digits(between(1, 4))],                             // 単語＋数字（例: wolf123）
+  [5, () => rs(ALNUM, between(9, 14))],                                       // 長めのランダム
+];
 function randomName() {
-  const r = Math.random();
-  let n;
-  if (r < 0.18) n = syl(2 + rnd(2));                                                    // 読める名前（4〜6文字）
-  else if (r < 0.28) n = Array.from({ length: 3 + rnd(3) }, () => pick(CHARS)).join('');   // 3〜5文字のランダム（数字・_も）
-  else if (r < 0.46) n = pick(WORDS) + digits(1 + rnd(4));                              // 単語＋数字（例: wolf123）
-  else if (r < 0.62) n = pick(WORDS) + '_' + pick(WORDS) + (rnd(2) ? digits(1 + rnd(3)) : '');   // 単語_単語（例: dark_fox07）
-  else if (r < 0.74) n = syl(4 + rnd(3));                                               // 長めの読める名前（8〜12文字）
-  else if (r < 0.84) n = rnd(2) ? '_' + pick(WORDS) + '_' : pick(WORDS) + '_' + syl(2); // _で挟む／_のあとに続ける
-  else if (r < 0.92) n = pick(WORDS) + pick(WORDS) + digits(rnd(5));                    // 単語＋単語＋数字（長い名前）
-  else n = pick(CHARS.slice(0, 26)).repeat(3 + rnd(4));                                 // 同じ文字の連続（例: aaaaa）
-  n = n.slice(0, 16);
+  const n = wpick(NAME_KINDS, k => k[0])[1]().slice(0, 16);
   return /^\w{3,16}$/.test(n) ? n : syl(2);
 }
 
