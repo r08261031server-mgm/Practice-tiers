@@ -120,7 +120,7 @@ function randomName() {
  * @param onChange      () => 一覧が変わった時に呼ぶ（例: io.emit('players:changed')）
  */
 function createGhosts({ gasCall, getCfg, getRegistered, titleOf = () => '', onChange = () => {} }) {
-  console.log('[ghosts] 仮プレイヤー機能を読み込みました');
+  console.log('[ghosts] プレイヤー機能を読み込みました');
   let rows = [];                 // シート「ghosts」の写し: { mcid, ratings, uuid }
   const missed = new Set();      // 実在しなかった名前（毎分しつこく問い合わせない）
   let busy = false;              // 自動追加の最中は、シートからの読み直しを止める
